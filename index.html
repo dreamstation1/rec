@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>녹음</title><meta name="robots" content="noindex">
+<style>
+:root{color-scheme:dark}
+body{margin:0;min-height:100vh;background:#05131b;color:#d8f3ff;font:17px/1.5 system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;box-sizing:border-box;text-align:center}
+h1{font-size:20px;font-weight:600;margin:0;color:#7fdcff}
+#big{width:180px;height:180px;border-radius:50%;border:3px solid #2fb7ef;background:#0a2a3a;color:#fff;font-size:22px;font-weight:700;cursor:pointer}
+#big.on{background:#c62828;border-color:#ff8a80;animation:p 1.4s infinite}
+@keyframes p{50%{box-shadow:0 0 0 18px rgba(255,82,82,.15)}}
+#time{font-size:40px;font-variant-numeric:tabular-nums}
+#st,#pc{color:#9fc6d6;min-height:1.5em}#warn{color:#ffb74d;min-height:1.5em}
+#key{display:none;gap:8px;flex-wrap:wrap;justify-content:center}
+#key input{font:inherit;padding:10px;border-radius:8px;border:1px solid #2fb7ef;background:#0a2a3a;color:#fff;width:14em;text-transform:uppercase}
+#key button{font:inherit;padding:10px 16px;border-radius:8px;border:0;background:#2fb7ef;color:#002}
+</style></head><body>
+<h1>녹음</h1>
+<div id="time">00:00</div>
+<button id="big" type="button">녹음 시작</button>
+<div id="st"></div>
+<div id="pc"></div>
+<div id="warn"></div>
+<form id="key"><input id="kv" autocomplete="off" placeholder="패드 열쇠" aria-label="패드 열쇠"><button>연결</button></form>
+<script>
+// 녹음 조각은 먼저 이 브라우저(IndexedDB)에 담고, 집 PC에 닿을 때마다 보내고 지움. 학교 등 PC에 못 닿는 곳에서는 담아만 둠
+const PC = (location.hostname === 'localhost' && new URLSearchParams(location.search).get('pc')) || 'https://node.tail9419fb.ts.net', $ = id => document.getElementById(id), big = $('big'), st = $('st'), pcEl = $('pc'), warn = $('warn'), tm = $('time');
+const MIME = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+const pad = n => String(n).padStart(2, '0'), clock = s => (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + pad(Math.floor(s / 60) % 60) + ':' + pad(s % 60), mb = n => (n / 1048576).toFixed(1) + 'MB';
+const stamp = () => { const d = new Date(); return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`; };
+let db, rec = null, stream = null, cur = null, seq = 0, t0 = 0, tick = 0, lock = null, pumping = false, reach = null;
+const token = () => localStorage.getItem('recToken') || '';
+// IndexedDB: chunks(key [id, seq]) / recs(id: {id, ext, sent, ended})
+const open = () => new Promise((ok, no) => { const r = indexedDB.open('rec', 1); r.onupgradeneeded = () => { r.result.createObjectStore('chunks', { keyPath: ['id', 'seq'] }); r.result.createObjectStore('recs', { keyPath: 'id' }); }; r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+const tx = (s, mode, f) => new Promise((ok, no) => { const t = db.transaction(s, mode), out = f(t.objectStore(s)); t.oncomplete = () => ok(out && 'result' in out ? out.result : out); t.onerror = () => no(t.error); });
+const all = s => tx(s, 'readonly', o => o.getAll());
+async function waiting() { const c = await all('chunks'); return { n: c.length, size: c.reduce((a, x) => a + x.blob.size, 0) }; }
+async function show() {
+  const w = await waiting(); st.textContent = w.n ? `패드에 담긴 것 ${mb(w.size)} · PC로 보낼 차례` : (rec ? '' : '패드에 남은 녹음 없음');
+  pcEl.textContent = !token() ? '' : reach === true ? '집 PC 연결됨' : reach === false ? '집 PC에 연결 안 됨 · 연결되면 자동으로 보내요' : '';
+  try { const e = await navigator.storage?.estimate(); if (e && e.quota && e.quota - e.usage < 200e6) warn.textContent = `패드 브라우저 공간이 ${mb(e.quota - e.usage)} 남았어요. 집 와이파이에서 보내 주세요.`; } catch {}
+}
+async function post(q, body) { return fetch(`${PC}/api/rec?${q}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-rec': token() }, body, cache: 'no-store' }); }
+async function pump() {
+  if (pumping || !token()) return; pumping = true;
+  try {
+    for (const r of (await all('recs')).sort((a, b) => a.id.localeCompare(b.id))) {
+      const cs = (await all('chunks')).filter(c => c.id === r.id).sort((a, b) => a.seq - b.seq);
+      for (const c of cs) {
+        let res; try { res = await post(`id=${r.id}&ext=${r.ext}&at=${r.sent}`, c.blob); } catch { reach = false; return; }
+        reach = true; const j = await res.json().catch(() => ({}));
+        if (res.status === 401) { localStorage.removeItem('recToken'); $('key').style.display = 'flex'; warn.textContent = '연결이 풀렸어요. 패드 열쇠를 다시 넣어 주세요.'; return; }
+        if (res.ok || (res.status === 409 && j.size === r.sent + c.blob.size)) { r.sent = j.size; await new Promise((ok, no) => { const t = db.transaction(['chunks', 'recs'], 'readwrite'), rs = t.objectStore('recs'); t.objectStore('chunks').delete([c.id, c.seq]); rs.get(r.id).onsuccess = e => { const x = e.target.result || r; x.sent = j.size; rs.put(x); }; t.oncomplete = ok; t.onerror = () => no(t.error); }); show(); continue; }
+        if (res.status === 409) { warn.textContent = `${r.id} 녹음의 PC 파일 크기가 달라서 멈췄어요.`; return; }
+        warn.textContent = j.error || 'PC가 받지 못했어요.'; return;
+      }
+      if (r.ended && !(cur && cur.id === r.id)) {
+        try { const res = await post(`id=${r.id}&ext=${r.ext}&at=${r.sent}&end=1`, new Blob([])); if (res.ok || res.status === 409) await tx('recs', 'readwrite', o => o.delete(r.id)); } catch { reach = false; return; }
+      }
+    }
+  } finally { pumping = false; show(); }
+}
+async function start() {
+  if (!MIME) { warn.textContent = '이 브라우저는 녹음을 못 해요. 크롬이나 사파리로 열어 주세요.'; return; }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } }); } catch { warn.textContent = '마이크를 쓸 수 없어요. 브라우저에서 마이크를 허용해 주세요.'; return; }
+  navigator.storage?.persist?.().catch(() => {});
+  cur = { id: stamp(), ext: MIME.includes('mp4') ? 'm4a' : MIME.includes('ogg') ? 'ogg' : 'webm', sent: 0, ended: false }; seq = 0; await tx('recs', 'readwrite', o => o.put(cur));
+  rec = new MediaRecorder(stream, { mimeType: MIME, audioBitsPerSecond: 32000 });
+  rec.ondataavailable = async e => { if (!e.data || !e.data.size) return; const c = { id: cur.id, seq: seq++, blob: e.data }; try { await tx('chunks', 'readwrite', o => o.put(c)); } catch { warn.textContent = '패드 브라우저 공간이 꽉 찼어요. 녹음을 멈췄어요.'; stop(); return; } pump(); show(); };
+  rec.onstop = async () => { stream.getTracks().forEach(t => t.stop()); clearInterval(tick); lock?.release().catch(() => {}); lock = null; big.classList.remove('on'); big.textContent = '녹음 시작'; await new Promise(r => setTimeout(r, 300)); const r = (await all('recs')).find(x => x.id === cur.id); if (r) { r.ended = true; await tx('recs', 'readwrite', o => o.put(r)); } cur = null; rec = null; pump(); show(); };
+  rec.start(5000); t0 = Date.now(); big.classList.add('on'); big.textContent = '멈추기'; warn.textContent = '';
+  tick = setInterval(() => { tm.textContent = clock(Math.round((Date.now() - t0) / 1000)); }, 500);
+  try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+  if (!lock) warn.textContent = '녹음 중에는 화면을 켜 두세요. 화면이 꺼지면 녹음이 멈출 수 있어요.';
+}
+function stop() { if (rec?.state === 'recording') rec.stop(); }
+big.onclick = () => rec?.state === 'recording' ? stop() : start();
+$('key').onsubmit = async e => {
+  e.preventDefault(); const k = $('kv').value.trim(); if (!k) return;
+  try { const r = await fetch(PC + '/api/reclogin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: k }) }), j = await r.json().catch(() => ({}));
+    if (r.ok && j.token) { localStorage.setItem('recToken', j.token); $('key').style.display = 'none'; $('kv').value = ''; warn.textContent = ''; reach = true; pump(); show(); } else warn.textContent = j.error || '열쇠가 맞지 않아요.';
+  } catch { warn.textContent = '집 PC에 연결이 안 돼요. 열쇠는 집 와이파이에서 한 번 넣어 주세요.'; }
+};
+document.addEventListener('visibilitychange', async () => { if (document.visibilityState === 'visible') { pump(); if (rec?.state === 'recording' && !lock) { try { lock = await navigator.wakeLock?.request('screen'); } catch {} } } });
+window.addEventListener('online', pump);
+window.addEventListener('beforeunload', e => { if (rec?.state === 'recording') { e.preventDefault(); e.returnValue = ''; } });
+(async () => {
+  db = await open();
+  // 페이지를 닫았다 다시 열었을 때: 끝나지 않은 녹음은 끝난 걸로 표시하고 보냄
+  for (const r of await all('recs')) if (!r.ended) { r.ended = true; await tx('recs', 'readwrite', o => o.put(r)); }
+  if (!token()) { $('key').style.display = 'flex'; warn.textContent = '처음 한 번만, 집 와이파이에서 패드 열쇠를 넣어 주세요. 녹음은 지금도 할 수 있어요.'; }
+  show(); pump(); setInterval(pump, 15000);
+})();
+</script>
+</body></html>
